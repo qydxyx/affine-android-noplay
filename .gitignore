@@ -1,0 +1,44 @@
+# Secrets — never commit
+*.jks
+*.keystore
+*.p12
+*.pem
+.signing-pass
+.signing-pass*
+**/signing-pass*
+secrets/
+*.env
+.env.*
+
+# Android / build outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+decoded/
+sidecar-work/
+aligned-unsigned.apk
+unsigned.apk
+*.apk.idsig
+
+# Node / Yarn / Rust / Gradle
+node_modules/
+.yarn/cache/
+.yarn/install-state.gz
+dist/
+build/
+out/
+coverage/
+target/
+.gradle/
+local.properties
+*.iml
+.idea/
+.cxx/
+.externalNativeBuild/
+
+# OS / editor
+.DS_Store
+*.swp
+*~

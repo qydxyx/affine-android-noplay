@@ -1,0 +1,151 @@
+diff --git a/packages/frontend/apps/android/App/app/build.gradle b/packages/frontend/apps/android/App/app/build.gradle
+index ee15fb5..57ae888 100644
+--- a/packages/frontend/apps/android/App/app/build.gradle
++++ b/packages/frontend/apps/android/App/app/build.gradle
+@@ -9,11 +9,18 @@ plugins {
+     alias libs.plugins.ksp
+     alias libs.plugins.rust.android
+     alias libs.plugins.compose
+-    alias libs.plugins.google.service
+-    alias libs.plugins.firebase.crashlytics
++    alias libs.plugins.google.service apply false
++    alias libs.plugins.firebase.crashlytics apply false
+     alias libs.plugins.hilt
+ }
+ 
++// Local optional no-Play build: no production Google configuration is fabricated.
++def noPlay = providers.gradleProperty('affineNoPlay').map { it.toBoolean() }.getOrElse(false)
++if (!noPlay) {
++    apply plugin: 'com.google.gms.google-services'
++    apply plugin: 'com.google.firebase.crashlytics'
++}
++
+ def nativeTarget = System.getenv('AFFINE_ANDROID_NATIVE_TARGET') ?: 'arm64'
+ def nativeAbi = nativeTarget == 'x86_64' ? 'x86_64' : 'arm64-v8a'
+ 
+@@ -27,9 +34,11 @@ android {
+         applicationId = "app.affine.pro"
+         minSdkVersion = rootProject.ext.minSdkVersion
+         targetSdkVersion = rootProject.ext.targetSdkVersion
+-        versionCode = 1
++        versionCode = providers.gradleProperty('affineVersionCode').map { it.toInteger() }.getOrElse(1)
+         versionName = System.getenv('VERSION_NAME') ?: 'v1.0.0-local'
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
++        manifestPlaceholders = [firebaseInitEnabled: (!noPlay).toString()]
++        buildConfigField "boolean", "NO_PLAY", noPlay.toString()
+         aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+diff --git a/packages/frontend/apps/android/App/app/src/main/AndroidManifest.xml b/packages/frontend/apps/android/App/app/src/main/AndroidManifest.xml
+index 6faa59a..2257089 100644
+--- a/packages/frontend/apps/android/App/app/src/main/AndroidManifest.xml
++++ b/packages/frontend/apps/android/App/app/src/main/AndroidManifest.xml
+@@ -1,5 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:tools="http://schemas.android.com/tools">
+ 
+     <queries>
+         <intent>
+@@ -18,6 +19,14 @@
+         android:usesCleartextTraffic="true"
+         android:theme="@style/AppTheme">
+ 
++        <!-- Firebase cannot initialize without the unpublished production config.
++             Disable its auto-initialization only for the optional no-Play build. -->
++        <provider
++            android:name="com.google.firebase.provider.FirebaseInitProvider"
++            android:authorities="${applicationId}.firebaseinitprovider"
++            android:enabled="${firebaseInitEnabled}"
++            tools:replace="android:enabled" />
++
+         <activity
+             android:name=".MainActivity"
+             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
+diff --git a/packages/frontend/apps/android/App/app/src/main/java/app/affine/pro/AFFiNEApp.kt b/packages/frontend/apps/android/App/app/src/main/java/app/affine/pro/AFFiNEApp.kt
+index 7c9829f..73c9859 100644
+--- a/packages/frontend/apps/android/App/app/src/main/java/app/affine/pro/AFFiNEApp.kt
++++ b/packages/frontend/apps/android/App/app/src/main/java/app/affine/pro/AFFiNEApp.kt
+@@ -30,13 +30,14 @@ class AFFiNEApp : Application() {
+         if (BuildConfig.DEBUG) {
+             Timber.plant(AffineDebugTree())
+         } else {
+-            Timber.plant(CrashlyticsTree(), FileTree(applicationContext))
++            if (!BuildConfig.NO_PLAY) Timber.plant(CrashlyticsTree())
++            Timber.plant(FileTree(applicationContext))
+         }
+         Timber.i("Application started.")
+         // init capacitor config
+         CapacitorConfig.init(baseContext)
+         // init crashlytics
+-        Firebase.crashlytics.setCustomKeys {
++        if (!BuildConfig.NO_PLAY) Firebase.crashlytics.setCustomKeys {
+             key("affine_version", CapacitorConfig.getAffineVersion())
+         }
+     }
+diff --git a/packages/frontend/apps/android/App/app/src/main/java/app/affine/pro/service/OkHttp.kt b/packages/frontend/apps/android/App/app/src/main/java/app/affine/pro/service/OkHttp.kt
+index 1de5c02..8098c87 100644
+--- a/packages/frontend/apps/android/App/app/src/main/java/app/affine/pro/service/OkHttp.kt
++++ b/packages/frontend/apps/android/App/app/src/main/java/app/affine/pro/service/OkHttp.kt
+@@ -1,5 +1,6 @@
+ package app.affine.pro.service
+ 
++import app.affine.pro.BuildConfig
+ import app.affine.pro.AFFiNEApp
+ import app.affine.pro.CapacitorConfig
+ import app.affine.pro.utils.LocalNetwork
+@@ -82,7 +83,7 @@ object CookieStore {
+             cookies.find { it.name == AFFINE_USER_ID }?.let {
+                 Timber.d("Update user id [${it.value}]")
+                 AFFiNEApp.context().dataStore.set(host + AFFINE_USER_ID, it.toString())
+-                Firebase.crashlytics.setUserId(it.value)
++                if (!BuildConfig.NO_PLAY) Firebase.crashlytics.setUserId(it.value)
+             }
+             cookies.find { it.name == AFFINE_CSRF_TOKEN }?.let {
+                 AFFiNEApp.context().dataStore.set(host + AFFINE_CSRF_TOKEN, it.toString())
+@@ -100,7 +101,7 @@ object CookieStore {
+         MainScope().launch(Dispatchers.IO) {
+             AFFiNEApp.context().dataStore.del(host + AFFINE_USER_ID)
+             AFFiNEApp.context().dataStore.del(host + AFFINE_CSRF_TOKEN)
+-            Firebase.crashlytics.setUserId("")
++            if (!BuildConfig.NO_PLAY) Firebase.crashlytics.setUserId("")
+         }
+     }
+ 
+diff --git a/packages/frontend/apps/android/App/app/src/main/java/app/affine/pro/utils/logger/FileTree.kt b/packages/frontend/apps/android/App/app/src/main/java/app/affine/pro/utils/logger/FileTree.kt
+index bcd0c54..89bf1d8 100644
+--- a/packages/frontend/apps/android/App/app/src/main/java/app/affine/pro/utils/logger/FileTree.kt
++++ b/packages/frontend/apps/android/App/app/src/main/java/app/affine/pro/utils/logger/FileTree.kt
+@@ -43,6 +43,8 @@ class FileTree(context: Context) : Timber.Tree() {
+     }
+ 
+     suspend fun checkAndUploadOldLogs(server: HttpUrl) {
++        // No Firebase cloud log upload in the optional local no-Play build.
++        if (BuildConfig.NO_PLAY) return
+         val today = dateFormat.format(Date())
+         logDirectory.listFiles()?.forEach { file ->
+             val fileName = file.name
+diff --git a/packages/frontend/apps/android/App/gradle/gradle-daemon-jvm.properties b/packages/frontend/apps/android/App/gradle/gradle-daemon-jvm.properties
+index baa28d1..b654ba2 100644
+--- a/packages/frontend/apps/android/App/gradle/gradle-daemon-jvm.properties
++++ b/packages/frontend/apps/android/App/gradle/gradle-daemon-jvm.properties
+@@ -9,5 +9,5 @@ toolchainUrl.UNIX.AARCH64=https\://api.foojay.io/disco/v3.0/ids/491f83666ae7f4d6
+ toolchainUrl.UNIX.X86_64=https\://api.foojay.io/disco/v3.0/ids/0d1a1acdc708062093673f65aa9aba4b/redirect
+ toolchainUrl.WINDOWS.AARCH64=https\://api.foojay.io/disco/v3.0/ids/d09679dc60fe5aa05ef7d03efdefac20/redirect
+ toolchainUrl.WINDOWS.X86_64=https\://api.foojay.io/disco/v3.0/ids/ed4e3bf2f5e7c5d9aabc4cbd8acd555e/redirect
+-toolchainVendor=JETBRAINS
++toolchainVendor=ADOPTIUM
+ toolchainVersion=21
+diff --git a/packages/frontend/apps/android/package.json b/packages/frontend/apps/android/package.json
+index 603a8db..1d7b2d1 100644
+--- a/packages/frontend/apps/android/package.json
++++ b/packages/frontend/apps/android/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "@affine/android",
+-  "version": "0.27.5",
++  "version": "0.27.5-beta.4",
+   "description": "AFFiNE Desktop Web application",
+   "private": true,
+   "scripts": {
