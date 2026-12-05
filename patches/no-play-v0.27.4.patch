@@ -208,7 +208,7 @@ diff --git a/packages/frontend/apps/android/src/app.tsx b/packages/frontend/apps
 +        height: 0,
 +      });
 +    };
-
++
 +    Promise.all([
 +      Keyboard.addListener('keyboardWillShow', info => {
 +        emitKeyboardShow(info.keyboardHeight);
