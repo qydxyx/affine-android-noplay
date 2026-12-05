@@ -1,12 +1,4 @@
 # Build AFFiNE Android no-play / debug APKs against an official upstream tag.
-#
-# IMPORTANT (private repo runners):
-# GitHub-hosted ubuntu-latest for *private* repos is 2 vCPU / 8 GB RAM / 14 GB SSD
-# (docs.github.com → GitHub-hosted runners reference). Local cold Gradle builds on
-# an 8-CPU / 15 GB machine took ~18–21 minutes; a full yarn + Rust + Gradle cold
-# build needs more headroom. Expect OOM or multi-hour thrashing on the standard
-# private runner unless you add a larger runner, a self-hosted runner, or rely on
-# the lightweight sidecar-remap mode.
 name: Build AFFiNE Android no-play APK
 
 permissions:
@@ -19,9 +11,9 @@ on:
         description: "full-build = compile from upstream tag; sidecar-remap = binary remap an existing same-package debug APK"
         type: choice
         options:
-          - sidecar-remap
           - full-build
-        default: sidecar-remap
+          - sidecar-remap
+        default: full-build
       affine_tag:
         description: "Upstream toeverything/AFFiNE tag (full-build)"
         type: string
@@ -34,17 +26,21 @@ on:
           - betaRelease
           - stableDebug
           - stableRelease
-        default: betaDebug
+        default: betaRelease
       version_code:
         description: "Gradle -PaffineVersionCode (full-build)"
         type: string
-        default: "439"
+        default: "440"
       version_name:
         description: "VERSION_NAME env / sidecar versionName"
         type: string
-        default: "0.27.4-debug"
+        default: "0.27.4-opt"
       side_by_side:
         description: "Remap to app.affine.pro.debug (full-build source tree) or force sidecar package"
+        type: boolean
+        default: false
+      publish_release:
+        description: "Publish the signed APK directly to GitHub Releases (full-build)"
         type: boolean
         default: true
       source_apk_url:
@@ -106,7 +102,6 @@ jobs:
             exit 1
           fi
           echo "${AFFINE_SIGNING_KEYSTORE_BASE64}" | base64 -d > "$HOME/signing.jks"
-          # Do not print keystore contents
           test -s "$HOME/signing.jks"
           echo "keystore bytes=$(wc -c < "$HOME/signing.jks")"
 
@@ -147,13 +142,11 @@ jobs:
   full-build:
     if: inputs.mode == 'full-build'
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 180
     env:
-      # Keep heaps tiny on the 8 GB private runner. Still may OOM.
-      NODE_OPTIONS: --max-old-space-size=3072
-      GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=1 -Xmx2g -XX:MaxMetaspaceSize=512m -Dkotlin.daemon.jvmoptions=-Xmx1g
-      CARGO_BUILD_JOBS: "1"
-      RAYON_NUM_THREADS: "1"
+      NODE_OPTIONS: --max-old-space-size=4096
+      GRADLE_OPTS: -Dorg.gradle.daemon=false -Xmx3g -XX:MaxMetaspaceSize=768m -Dkotlin.daemon.jvmoptions=-Xmx1536m
+      CARGO_INCREMENTAL: "0"
       AFFINE_ANDROID_NATIVE_TARGET: arm64
     steps:
       - name: Checkout wrapper
@@ -161,21 +154,21 @@ jobs:
         with:
           path: wrapper
 
-      - name: Warn about private runner RAM
-        run: |
-          echo "::warning::Private GitHub-hosted ubuntu-latest is 2 vCPU / 8 GB RAM. Local cold builds used ~15 GB. This job may OOM. Prefer a larger/self-hosted runner, or use mode=sidecar-remap."
-          free -h
-          nproc
-          df -h
-
-      - name: Add swap (mitigation only)
+      - name: Configure swap & parallelism
         run: |
           set -euo pipefail
           sudo fallocate -l 8G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=8192
           sudo chmod 600 /mnt/swapfile
           sudo mkswap /mnt/swapfile
           sudo swapon /mnt/swapfile
+          CPUS="$(nproc)"
+          JOBS=$(( CPUS > 4 ? 4 : CPUS ))
+          echo "CARGO_BUILD_JOBS=${JOBS}" >> "$GITHUB_ENV"
+          echo "RAYON_NUM_THREADS=${JOBS}" >> "$GITHUB_ENV"
+          echo "GRADLE_WORKERS=$(( CPUS > 2 ? 2 : 1 ))" >> "$GITHUB_ENV"
+          echo "Runner CPUs=${CPUS}, CARGO_BUILD_JOBS=${JOBS}"
           free -h
+          df -h
 
       - name: Checkout upstream AFFiNE @ ${{ inputs.affine_tag }}
         uses: actions/checkout@v4
@@ -216,27 +209,47 @@ jobs:
           corepack prepare yarn@4.18.0 --activate
           yarn --version
 
+      - name: Cache Yarn
+        uses: actions/cache@v4
+        with:
+          path: |
+            AFFiNE/.yarn/cache
+            ~/.cache/yarn
+          key: yarn-${{ runner.os }}-${{ hashFiles('AFFiNE/yarn.lock') }}
+          restore-keys: |
+            yarn-${{ runner.os }}-
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
 
+      - name: Setup Gradle (with caching)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
           packages: platforms;android-36 build-tools;35.0.0 ndk;28.2.13676358 platform-tools cmake;3.22.1
 
-      - name: Install Rust + Android target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
+      - name: Ensure Rust toolchain + Android arm64 target
+        working-directory: AFFiNE
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustup target add aarch64-linux-android
+          rustc --version
+          cargo --version
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: AFFiNE -> target
-          shared-key: affine-android-arm64
+          shared-key: affine-android-arm64-${{ inputs.affine_tag }}-${{ inputs.build_type }}
+          cache-on-failure: true
 
       - name: Yarn install
         working-directory: AFFiNE
@@ -245,10 +258,15 @@ jobs:
       - name: Build Android web bundle + cap sync
         working-directory: AFFiNE
         env:
-          BUILD_TYPE: beta
           PUBLIC_PATH: /
         run: |
           set -euo pipefail
+          if [[ "${{ inputs.build_type }}" == stable* ]]; then
+            export BUILD_TYPE=stable
+          else
+            export BUILD_TYPE=beta
+          fi
+          echo "BUILD_TYPE=$BUILD_TYPE"
           yarn affine @affine/android build
           yarn affine @affine/android sync
 
@@ -258,19 +276,16 @@ jobs:
           VERSION_NAME: ${{ inputs.version_name }}
         run: |
           set -euo pipefail
-          TASK="assemble${{ inputs.build_type }}"
-          # Cap first letter already camel in input (betaDebug -> assembleBetaDebug)
-          # inputs are betaDebug etc; Gradle task is assembleBetaDebug
           case "${{ inputs.build_type }}" in
             betaDebug) TASK=assembleBetaDebug ;;
             betaRelease) TASK=assembleBetaRelease ;;
             stableDebug) TASK=assembleStableDebug ;;
             stableRelease) TASK=assembleStableRelease ;;
           esac
-          echo "Running $TASK"
-          ./gradlew --no-daemon --max-workers=1 \
+          echo "Running $TASK with max-workers=${GRADLE_WORKERS}"
+          ./gradlew --no-daemon --max-workers="${GRADLE_WORKERS}" \
             -PaffineNoPlay=true \
-            -PaffineVersionCode=${{ inputs.version_code }} \
+            -PaffineVersionCode="${{ inputs.version_code }}" \
             "$TASK"
 
       - name: Locate APK
@@ -298,12 +313,14 @@ jobs:
         run: |
           set -euo pipefail
           BT="$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}"/build-tools/* | sort -V | tail -1)"
-          IN="$HOME/apk-out/app-unsigned-or-debug.apk"
           ALIGNED="$HOME/apk-out/aligned.apk"
-          OUT="$HOME/apk-out/AFFiNE-${{ inputs.affine_tag }}-noplay-${{ inputs.build_type }}.apk"
-          # Strip existing signature then resign for consistent cert
+          SUFFIX=""
+          if [[ "${{ inputs.side_by_side }}" == "true" ]]; then
+            SUFFIX="-sidecar"
+          fi
+          OUT="$HOME/apk-out/AFFiNE-${{ inputs.affine_tag }}-noplay-${{ inputs.build_type }}${SUFFIX}.apk"
           python3 - <<'PY'
-          import zipfile, pathlib, sys
+          import zipfile, pathlib
           src = pathlib.Path.home() / "apk-out/app-unsigned-or-debug.apk"
           dst = pathlib.Path.home() / "apk-out/stripped.apk"
           if dst.exists(): dst.unlink()
@@ -333,23 +350,26 @@ jobs:
             --out "$OUT" \
             "$ALIGNED"
           "${BT}/apksigner" verify --print-certs "$OUT" | sed 's/:[0-9A-Fa-f][0-9A-Fa-f]/:**/g' || true
-          sha256sum "$OUT"
+          sha256sum "$OUT" | tee "${OUT}.sha256"
           echo "OUT_APK=$OUT" >> "$GITHUB_ENV"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: affine-${{ inputs.affine_tag }}-${{ inputs.build_type }}
-          path: ${{ env.OUT_APK }}
+          path: |
+            ${{ env.OUT_APK }}
+            ${{ env.OUT_APK }}.sha256
           if-no-files-found: error
           retention-days: 14
-          
-      - name: Publish APK to GitHub Release
-        if: ${{ inputs.build_type == 'betaRelease' || inputs.build_type == 'release' }}
+
+      - name: Publish signed APK to GitHub Release
+        if: ${{ inputs.publish_release }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.affine_tag }}-${{ inputs.build_type }}-${{ inputs.version_code }}
+          tag_name: ${{ inputs.affine_tag }}-${{ inputs.build_type }}-vc${{ inputs.version_code }}
           name: AFFiNE ${{ inputs.version_name }} (${{ inputs.build_type }})
+          prerelease: ${{ contains(inputs.build_type, 'Debug') }}
           files: |
-            AFFiNE/packages/frontend/apps/android/App/app/build/outputs/apk/**/*.apk
-
+            ${{ env.OUT_APK }}
+            ${{ env.OUT_APK }}.sha256
