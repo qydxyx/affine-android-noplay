@@ -60,9 +60,6 @@ concurrency:
   group: affine-android-noplay-${{ github.ref }}-${{ inputs.mode }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
-
 jobs:
   sidecar-remap:
     if: inputs.mode == 'sidecar-remap'
