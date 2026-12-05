@@ -147,3 +147,385 @@ index baa28d1..b654ba2 100644
 -toolchainVendor=JETBRAINS
 +toolchainVendor=ADOPTIUM
  toolchainVersion=21
+diff --git a/packages/frontend/apps/android/src/app.tsx b/packages/frontend/apps/android/src/app.tsx
+--- a/packages/frontend/apps/android/src/app.tsx
++++ b/packages/frontend/apps/android/src/app.tsx
+@@ -73,6 +73,7 @@
+   getValidAccessToken,
+ } from './proxy';
+ 
++let nbstoreWorker: Worker | undefined;
+ const storeManagerClient = createStoreManagerClient();
+ setTelemetryTransport(storeManagerClient.telemetry);
+ window.addEventListener('beforeunload', () => {
+@@ -322,6 +323,7 @@
+ });
+ frameworkProvider.get(LifecycleService).applicationStart();
+ CapacitorApp.addListener('appStateChange', ({ isActive }) => {
++  nbstoreWorker?.postMessage({ type: 'app-visibility-change', isActive });
+   if (!isActive) return;
+   const servers = frameworkProvider.get(ServersService).servers$.value;
+   Promise.allSettled(
+@@ -495,6 +497,7 @@
+ 
+ function createStoreManagerClient() {
+   const worker = new Worker(getWorkerUrl('nbstore'));
++  nbstoreWorker = worker;
+   const { port1: nativeDBApiChannelServer, port2: nativeDBApiChannelClient } =
+     new MessageChannel();
+   AsyncCall<typeof NbStoreNativeDBApis>(NbStoreNativeDBApis, {
+diff --git a/packages/frontend/apps/android/src/proxy.ts b/packages/frontend/apps/android/src/proxy.ts
+--- a/packages/frontend/apps/android/src/proxy.ts
++++ b/packages/frontend/apps/android/src/proxy.ts
+@@ -6,17 +6,78 @@
+ 
+ import { Auth } from './plugins/auth';
+ 
++const TOKEN_CACHE_MAX_TTL_MS = 60_000;
++const TOKEN_CACHE_FALLBACK_TTL_MS = 30_000;
++const TOKEN_EXPIRY_SAFETY_MARGIN_MS = 60_000;
++
++const tokenCache = new Map<string, { token: string; expiresAt: number }>();
++const inFlightTokenRequests = new Map<string, Promise<string | null>>();
++
++function parseJwtExpiryMs(token: string): number | null {
++  try {
++    const parts = token.split('.');
++    if (parts.length < 2) return null;
++    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
++    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
++    const payload = JSON.parse(atob(padded)) as { exp?: unknown };
++    return typeof payload.exp === 'number' ? payload.exp * 1000 : null;
++  } catch {
++    return null;
++  }
++}
++
++function cacheAccessToken(endpointKey: string, token: string) {
++  const now = Date.now();
++  const jwtExpMs = parseJwtExpiryMs(token);
++  const expiresAt =
++    jwtExpMs !== null
++      ? Math.min(now + TOKEN_CACHE_MAX_TTL_MS, jwtExpMs - TOKEN_EXPIRY_SAFETY_MARGIN_MS)
++      : now + TOKEN_CACHE_FALLBACK_TTL_MS;
++  if (expiresAt > now + 2_000) {
++    tokenCache.set(endpointKey, { token, expiresAt });
++  } else {
++    tokenCache.delete(endpointKey);
++  }
++}
++
+ export const authRequestProvider: AuthRequestProvider = {
+   async getValidAccessToken(endpoint) {
+-    const { token } = await Auth.getValidAccessToken({
+-      endpoint: canonicalAuthEndpoint(endpoint),
+-    });
+-    return token ?? null;
++    const endpointKey = canonicalAuthEndpoint(endpoint);
++    const cached = tokenCache.get(endpointKey);
++    if (cached && cached.expiresAt > Date.now()) {
++      return cached.token;
++    }
++
++    const existing = inFlightTokenRequests.get(endpointKey);
++    if (existing) {
++      return existing;
++    }
++
++    const request = Auth.getValidAccessToken({ endpoint: endpointKey })
++      .then(({ token }) => {
++        if (token) {
++          cacheAccessToken(endpointKey, token);
++          return token;
++        }
++        tokenCache.delete(endpointKey);
++        return null;
++      })
++      .finally(() => {
++        inFlightTokenRequests.delete(endpointKey);
++      });
++
++    inFlightTokenRequests.set(endpointKey, request);
++    return request;
+   },
+   async refreshAccessToken(endpoint) {
++    const endpointKey = canonicalAuthEndpoint(endpoint);
++    tokenCache.delete(endpointKey);
+     const { token } = await Auth.refreshAccessToken({
+-      endpoint: canonicalAuthEndpoint(endpoint),
++      endpoint: endpointKey,
+     });
++    if (token) {
++      cacheAccessToken(endpointKey, token);
++    }
+     return token;
+   },
+ };
+@@ -28,7 +89,10 @@
+ }
+ 
+ export async function clearEndpointSession(endpoint: string) {
++  const endpointKey = canonicalAuthEndpoint(endpoint);
++  tokenCache.delete(endpointKey);
++  inFlightTokenRequests.delete(endpointKey);
+   await Auth.clearEndpointSession({
+-    endpoint: canonicalAuthEndpoint(endpoint),
++    endpoint: endpointKey,
+   });
+ }
+diff --git a/packages/frontend/apps/android/src/nbstore.worker.ts b/packages/frontend/apps/android/src/nbstore.worker.ts
+--- a/packages/frontend/apps/android/src/nbstore.worker.ts
++++ b/packages/frontend/apps/android/src/nbstore.worker.ts
+@@ -30,7 +30,29 @@
+     .catch(() => cb({ error: 'AUTH_SESSION_TEMPORARILY_UNAVAILABLE' }));
+ });
+ 
++let backgroundPauseTimer: ReturnType<typeof setTimeout> | undefined;
++
+ globalThis.addEventListener('message', e => {
++  if (e.data?.type === 'app-visibility-change') {
++    const active = Boolean(e.data.isActive);
++    if (backgroundPauseTimer !== undefined) {
++      clearTimeout(backgroundPauseTimer);
++      backgroundPauseTimer = undefined;
++    }
++    if (active) {
++      (globalThis as { __affineAppActive?: boolean }).__affineAppActive = true;
++      globalThis.dispatchEvent(new Event('affine:app-active-change'));
++    } else {
++      backgroundPauseTimer = setTimeout(() => {
++        backgroundPauseTimer = undefined;
++        (globalThis as { __affineAppActive?: boolean }).__affineAppActive =
++          false;
++        globalThis.dispatchEvent(new Event('affine:app-active-change'));
++      }, 3000);
++    }
++    return;
++  }
++
+   if (e.data.type === 'auth-access-token-channel') {
+     authProvider.setPort(e.ports[0] as MessagePort);
+     return;
+diff --git a/packages/common/nbstore/src/connection/connection.ts b/packages/common/nbstore/src/connection/connection.ts
+--- a/packages/common/nbstore/src/connection/connection.ts
++++ b/packages/common/nbstore/src/connection/connection.ts
+@@ -2,6 +2,25 @@
+ 
+ import { MANUALLY_STOP } from '../utils/throw-if-aborted';
+ 
++export function isNbStoreAppActive(): boolean {
++  return (globalThis as { __affineAppActive?: boolean }).__affineAppActive !== false;
++}
++
++export function onNbStoreAppActiveChange(
++  cb: (active: boolean) => void
++): () => void {
++  if (typeof globalThis.addEventListener !== 'function') {
++    return () => {};
++  }
++  const handler = () => {
++    cb(isNbStoreAppActive());
++  };
++  globalThis.addEventListener('affine:app-active-change', handler);
++  return () => {
++    globalThis.removeEventListener('affine:app-active-change', handler);
++  };
++}
++
+ export type ConnectionStatus =
+   | 'idle'
+   | 'connecting'
+@@ -37,6 +56,7 @@
+   private refCount = 0;
+   private connectingAbort?: AbortController;
+   private reconnectingAbort?: AbortController;
++  private disposeAppActiveListener?: () => void;
+ 
+   constructor() {}
+ 
+@@ -149,6 +169,9 @@
+       return;
+     }
+     this.setStatus('error', reason);
++    if (!isNbStoreAppActive()) {
++      return;
++    }
+     // reconnect
+ 
+     this.reconnectingAbort = new AbortController();
+@@ -168,10 +191,38 @@
+     return Math.min(this.retryDelay * 2 ** retryCount, this.maxRetryDelay);
+   }
+ 
++  private handleAppActiveChange(active: boolean) {
++    if (this.refCount === 0 || this.status === 'closed') {
++      return;
++    }
++    if (!active) {
++      this.connectingAbort?.abort(MANUALLY_STOP);
++      this.reconnectingAbort?.abort(MANUALLY_STOP);
++      this.connectingAbort = undefined;
++      this.reconnectingAbort = undefined;
++      if (this.status === 'connecting') {
++        this.setStatus('idle');
++      }
++      return;
++    }
++    this.retryCount = 0;
++    if (this.status !== 'connected') {
++      this.reconnectingAbort?.abort(MANUALLY_STOP);
++      this.reconnectingAbort = undefined;
++      this.innerConnect();
++    }
++  }
++
+   connect() {
+     this.refCount++;
+     if (this.refCount === 1) {
+-      this.innerConnect();
++      this.disposeAppActiveListener?.();
++      this.disposeAppActiveListener = onNbStoreAppActiveChange(active => {
++        this.handleAppActiveChange(active);
++      });
++      if (isNbStoreAppActive()) {
++        this.innerConnect();
++      }
+     }
+   }
+ 
+@@ -182,6 +233,8 @@
+       this.refCount = Math.max(this.refCount - 1, 0);
+     }
+     if (this.refCount === 0) {
++      this.disposeAppActiveListener?.();
++      this.disposeAppActiveListener = undefined;
+       this.innerDisconnect();
+       this.retryCount = 0;
+       this.setStatus('closed');
+diff --git a/packages/common/nbstore/src/sync/doc/peer.ts b/packages/common/nbstore/src/sync/doc/peer.ts
+--- a/packages/common/nbstore/src/sync/doc/peer.ts
++++ b/packages/common/nbstore/src/sync/doc/peer.ts
+@@ -3,6 +3,7 @@
+ import { Observable, ReplaySubject, share, Subject } from 'rxjs';
+ import { diffUpdate, encodeStateVectorFromUpdate, mergeUpdates } from 'yjs';
+ 
++import { isNbStoreAppActive, onNbStoreAppActiveChange } from '../../connection';
+ import type { DocStorage, DocSyncStorage } from '../../storage';
+ import { AsyncPriorityQueue } from '../../utils/async-priority-queue';
+ import { ClockMap } from '../../utils/clock';
+@@ -604,21 +605,44 @@
+       if (!shouldRetry) {
+         return;
+       }
+-      // wait for 5s before next retry
+-      await Promise.race([
+-        new Promise<void>(resolve => {
+-          setTimeout(resolve, 5000);
+-        }),
+-        new Promise((_, reject) => {
+-          // exit if manually stopped
+-          if (signal?.aborted) {
+-            reject(signal.reason);
++      // wait for 5s before next retry (pause in background, wake immediately on foreground)
++      await new Promise<void>((resolve, reject) => {
++        if (signal?.aborted) {
++          reject(signal.reason);
++          return;
++        }
++        let timer: ReturnType<typeof setTimeout> | undefined;
++        let offAppActive: (() => void) | undefined;
++        const cleanup = () => {
++          if (timer !== undefined) {
++            clearTimeout(timer);
++            timer = undefined;
+           }
+-          signal?.addEventListener('abort', () => {
+-            reject(signal.reason);
+-          });
+-        }),
+-      ]);
++          offAppActive?.();
++          offAppActive = undefined;
++          signal?.removeEventListener('abort', onAbort);
++        };
++        const onAbort = () => {
++          cleanup();
++          reject(signal?.reason);
++        };
++        signal?.addEventListener('abort', onAbort, { once: true });
++        offAppActive = onNbStoreAppActiveChange(active => {
++          if (active) {
++            cleanup();
++            resolve();
++          } else if (timer !== undefined) {
++            clearTimeout(timer);
++            timer = undefined;
++          }
++        });
++        if (isNbStoreAppActive()) {
++          timer = setTimeout(() => {
++            cleanup();
++            resolve();
++          }, 5000);
++        }
++      });
+     }
+   }
+ 
+diff --git a/packages/common/nbstore/src/sync/blob/peer.ts b/packages/common/nbstore/src/sync/blob/peer.ts
+--- a/packages/common/nbstore/src/sync/blob/peer.ts
++++ b/packages/common/nbstore/src/sync/blob/peer.ts
+@@ -1,6 +1,7 @@
+ import { difference } from 'lodash-es';
+ import { filter, Observable, ReplaySubject, share, Subject } from 'rxjs';
+ 
++import { isNbStoreAppActive, onNbStoreAppActiveChange } from '../../connection';
+ import type { BlobRecord, BlobStorage } from '../../storage';
+ import { OverCapacityError, OverSizeError } from '../../storage';
+ import type { BlobSyncStorage } from '../../storage/blob-sync';
+@@ -223,12 +224,43 @@
+         // should never reach here
+         console.warn('Blob full upload error, retry in 15s', err);
+       }
+-      // wait for 15s before next loop
++      // wait for 15s before next loop, and pause while app is in background
+       await new Promise<void>(resolve => {
+-        setTimeout(resolve, 15000);
++        let timer: ReturnType<typeof setTimeout> | undefined;
++        const onAbort = () => {
++          if (timer !== undefined) clearTimeout(timer);
++          resolve();
++        };
++        signal?.addEventListener('abort', onAbort, { once: true });
++        timer = setTimeout(() => {
++          signal?.removeEventListener('abort', onAbort);
++          resolve();
++        }, 15000);
+       });
+       if (signal?.aborted) {
+         return;
++      }
++      if (!isNbStoreAppActive()) {
++        await new Promise<void>(resolve => {
++          if (signal?.aborted || isNbStoreAppActive()) {
++            resolve();
++            return;
++          }
++          let offAppActive: (() => void) | undefined;
++          const onDone = () => {
++            offAppActive?.();
++            offAppActive = undefined;
++            signal?.removeEventListener('abort', onDone);
++            resolve();
++          };
++          offAppActive = onNbStoreAppActiveChange(active => {
++            if (active) onDone();
++          });
++          signal?.addEventListener('abort', onDone, { once: true });
++        });
++        if (signal?.aborted) {
++          return;
++        }
+       }
+     }
+   }
