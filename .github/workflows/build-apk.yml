@@ -9,6 +9,9 @@
 # the lightweight sidecar-remap mode.
 name: Build AFFiNE Android no-play APK
 
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
     inputs:
@@ -343,3 +346,13 @@ jobs:
           path: ${{ env.OUT_APK }}
           if-no-files-found: error
           retention-days: 14
+          
+      - name: Publish APK to GitHub Release
+        if: ${{ inputs.build_type == 'betaRelease' || inputs.build_type == 'release' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.affine_tag }}-${{ inputs.build_type }}-${{ inputs.version_code }}
+          name: AFFiNE ${{ inputs.version_name }} (${{ inputs.build_type }})
+          files: |
+            AFFiNE/packages/frontend/apps/android/App/app/build/outputs/apk/**/*.apk
+
