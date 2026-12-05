@@ -697,3 +697,15 @@ diff --git a/blocksuite/framework/std/src/inline/range/range-binding.ts b/blocks
          }
        })
        .catch(console.error);
+       diff --git a/packages/frontend/core/src/mobile/styles/mobile.css.ts b/packages/frontend/core/src/mobile/styles/mobile.css.ts
+       --- a/packages/frontend/core/src/mobile/styles/mobile.css.ts
+       +++ b/packages/frontend/core/src/mobile/styles/mobile.css.ts
+       @@ -18,7 +18,7 @@
+          minHeight: '100dvh',
+          overflowY: 'unset',
+          });
+    -globalStyle('body:has(>#app-tabs):not(:has(affine-keyboard-toolbar))', {
+     +globalStyle('body:has(>#app-tabs):not(:has(affine-keyboard-toolbar)):not(:has([data-tab="true"]))', {
+          paddingBottom: globalVars.appTabSafeArea,
+          });
+          globalStyle('body:has(affine-keyboard-toolbar)', {
